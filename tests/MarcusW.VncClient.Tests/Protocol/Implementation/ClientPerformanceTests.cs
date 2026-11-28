@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using MarcusW.VncClient.Protocol;
 using MarcusW.VncClient.Protocol.EncodingTypes;
 using MarcusW.VncClient.Protocol.Implementation;
+using MarcusW.VncClient.Protocol.Implementation.EncodingTypes.Frame;
 using MarcusW.VncClient.Protocol.Implementation.MessageTypes.Outgoing;
 using MarcusW.VncClient.Protocol.Implementation.MessageTypes.Incoming;
 using MarcusW.VncClient.Protocol.MessageTypes;
@@ -125,6 +126,45 @@ namespace MarcusW.VncClient.Tests.Protocol.Implementation
                 It.IsAny<CancellationToken>()), streaming ? Times.Once() : Times.Never());
             sender.Verify(s => s.EnqueueFramebufferUpdateRequest(new Rectangle(0, 0, 800, 600), true,
                 It.IsAny<CancellationToken>()), streaming ? Times.Never() : Times.Once());
+        }
+
+        [Fact]
+        public void Large_Framebuffer_Update_Leaves_The_Next_Message_Intact()
+        {
+            const ushort rectangleCount = 1537;
+            using var connection = new RfbConnection(new DefaultImplementation(), NullLoggerFactory.Instance, new ConnectParameters());
+            var context = new RfbConnectionContext(connection);
+            context.State = new ProtocolState(context) {
+                RemoteFramebufferSize = new Size(rectangleCount, 1),
+                RemoteFramebufferFormat = PixelFormat.Plain
+            };
+            context.SupportedEncodingTypes = ImmutableHashSet.Create<IEncodingType>(new RawEncodingType());
+            context.MessageSender = Mock.Of<IRfbMessageSender>();
+
+            using var stream = new MemoryStream();
+            Span<byte> header = stackalloc byte[3];
+            header[0] = 0; // Padding after the message type.
+            BinaryPrimitives.WriteUInt16BigEndian(header[1..], rectangleCount);
+            stream.Write(header);
+
+            // One raw 1x1 rectangle per pixel, with a 12-byte header and a 32-bit pixel.
+            byte[] rectangle = new byte[12 + PixelFormat.Plain.BytesPerPixel];
+            BinaryPrimitives.WriteUInt16BigEndian(rectangle.AsSpan(4), 1);
+            BinaryPrimitives.WriteUInt16BigEndian(rectangle.AsSpan(6), 1);
+            for (ushort x = 0; x < rectangleCount; x++)
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(rectangle, x);
+                stream.Write(rectangle);
+            }
+            stream.WriteByte((byte)WellKnownIncomingMessageType.Bell);
+            stream.Position = 0;
+
+            var transport = new Mock<ITransport>();
+            transport.SetupGet(t => t.Stream).Returns(stream);
+            new FramebufferUpdateMessageType(context).ReadMessage(transport.Object);
+
+            Assert.Equal((int)WellKnownIncomingMessageType.Bell, stream.ReadByte());
+            Assert.Equal(stream.Length, stream.Position);
         }
 
         [Fact]
